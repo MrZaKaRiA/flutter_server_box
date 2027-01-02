@@ -815,6 +815,26 @@ fn resolve_packages(dep: &ManifestDependency, pm: PackageManager) -> Vec<String>
         .unwrap_or_default()
 }
 
+/// Whether the distribution is RHEL 8 or later or built from it, whose
+/// repositories have no Btrfs at all. One name `dnf` does not know fails the
+/// whole install, so it must not be offered there.
+fn lacks_btrfs(os_release: &HashMap<String, String>) -> bool {
+    let field = |key: &str| os_release.get(key).map(|v| v.to_ascii_lowercase()).unwrap_or_default();
+    let id = field("ID");
+    let like = field("ID_LIKE");
+    let rhel = |name: &str| matches!(name, "rhel" | "centos");
+    let major = field("VERSION_ID").split('.').next().and_then(|v| v.parse::<u32>().ok());
+    // Alibaba Cloud Linux 3 is RHEL 8 compatible with its own major version
+    // numbering and ships without btrfs-progs in default repositories.
+    if id == "alinux" {
+        return major.is_some_and(|major| major >= 3);
+    }
+    // Amazon Linux says it is like them, with its own packages and versions.
+    id != "amzn"
+        && (rhel(&id) || like.split_whitespace().any(rhel))
+        && major.is_some_and(|major| major >= 8)
+}
+
 fn is_manual_only_tool(dep: &ManifestDependency) -> bool {
     dep.manual_only || lookup_builtin(&dep.tool).is_some_and(|entry| entry.manual_only)
 }
@@ -1143,6 +1163,7 @@ pub fn parse_probe_output(
         _ => None,
     });
 
+    let no_btrfs = lacks_btrfs(&os_rel);
     let mut items = Vec::with_capacity(applicable.len());
     for dep in &applicable {
         let status = if let Some(reason) = outdated_tools.get(dep.tool.as_str()) {
@@ -1154,6 +1175,7 @@ pub fn parse_probe_output(
         };
 
         let packages = hint_pm
+            .filter(|pm| !(no_btrfs && dep.tool == "mkfs.btrfs" && !dep.packages.contains_key(pm.as_str())))
             .map(|pm| resolve_packages(dep, pm))
             .unwrap_or_default();
 
@@ -1790,6 +1812,55 @@ missing firewalld
         let rep_ok = parse_probe_output(&deps, installed_ufw, "en").expect("parse");
         assert_eq!(rep_ok.missing_required_count, 0);
         assert!(rep_ok.items.iter().all(|i| i.group_satisfied));
+    }
+
+    #[test]
+    fn btrfs_is_not_offered_where_the_distribution_has_none() {
+        let deps = vec![dep("smartctl", false), dep("mkfs.btrfs", false)];
+        let probe = |release: &str| {
+            let raw = format!(
+                "### os\nLinux\n### uid\n0\n### os_release\n{release}\n### pm\ndnf\n### tools\n\
+                 missing smartctl\nmissing mkfs.btrfs\n### checks\n### end\n"
+            );
+            parse_probe_output(&deps, &raw, "en").expect("parse")
+        };
+        let offered = |release: &str| {
+            let report = probe(release);
+            let btrfs = report.items.iter().find(|i| i.tool == "mkfs.btrfs").unwrap();
+            assert_eq!(btrfs.manual_only, btrfs.packages.is_empty());
+            !btrfs.packages.is_empty()
+        };
+
+        assert!(!offered("ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"9.4\""));
+        assert!(!offered("ID=\"rhel\"\nID_LIKE=\"fedora\"\nVERSION_ID=\"8.10\""));
+        assert!(!offered("ID=\"centos\"\nID_LIKE=\"rhel fedora\"\nVERSION_ID=\"9\""));
+        assert!(!offered("ID=\"alinux\"\nID_LIKE=\"rhel fedora centos anolis\"\nVERSION_ID=\"3\""));
+        assert!(offered("ID=\"alinux\"\nID_LIKE=\"rhel fedora centos\"\nVERSION_ID=\"2.1903\""));
+        assert!(offered("ID=\"amzn\"\nID_LIKE=\"fedora\"\nVERSION_ID=\"2023\""));
+        assert!(offered("ID=\"amzn\"\nID_LIKE=\"centos rhel fedora\"\nVERSION_ID=\"2023\""));
+        assert!(offered("ID=\"centos\"\nID_LIKE=\"rhel fedora\"\nVERSION_ID=\"7\""));
+        assert!(offered("ID=fedora\nVERSION_ID=41"));
+        assert!(offered("ID=\"ol\"\nID_LIKE=\"fedora\"\nVERSION_ID=\"9.4\""));
+
+        // An explicit manifest override on `dep.packages` is respected even on
+        // RHEL-family hosts without built-in btrfs-progs.
+        let mut custom_btrfs = dep("mkfs.btrfs", false);
+        custom_btrfs
+            .packages
+            .insert("dnf".into(), vec!["custom-btrfs-progs".into()]);
+        let raw_custom = "### os\nLinux\n### uid\n0\n### os_release\n\
+            ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"9.4\"\n\
+            ### pm\ndnf\n### tools\nmissing mkfs.btrfs\n### checks\n### end\n";
+        let custom_report = parse_probe_output(&[custom_btrfs], raw_custom, "en").expect("parse");
+        let custom_item = &custom_report.items[0];
+        assert_eq!(custom_item.packages, ["custom-btrfs-progs"]);
+        assert!(!custom_item.manual_only);
+
+        // The rest still installs.
+        let rocky = probe("ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"9.4\"");
+        let plan = plan_install(&rocky, &["smartctl".into()]).unwrap();
+        assert_eq!(plan.packages, ["smartmontools"]);
+        assert!(plan.can_auto_install);
     }
 
     #[test]

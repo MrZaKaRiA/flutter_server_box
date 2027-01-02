@@ -940,6 +940,7 @@ void main() {
   test('plugin metadata and non-sensitive KV state replicate over log sync and respect SyncCategory.plugins', () async {
     final log = _Log();
     addTearDown(() => PluginBackup.syncRootDirForTest = null);
+    addTearDown(PluginBackup.resetForTest);
 
     Future<Directory> device(String name) async {
       final dir = await Directory.systemTemp.createTemp('sbm-plugins-$name-');
@@ -962,9 +963,10 @@ void main() {
     Stores.setting.pluginAutoUpdate.put(true);
     Stores.setting.pluginCardPlacements.put({'serverbox.gpu': 'inline'});
     await BundledPluginTracker(dirA.path).markDismissed('serverbox.iperf');
+    PluginBackup.touchUpdatedAt();
     final storeA = PluginStore(
       dirA,
-      onNonSensitiveChanged: PluginBackup.touchUpdatedAt,
+      onNonSensitiveChanged: PluginBackup.touchData,
     );
     await storeA.set(
       'serverbox.gpu',

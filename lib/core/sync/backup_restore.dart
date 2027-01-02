@@ -364,12 +364,19 @@ extension BackupV2Restore on BackupV2 {
 
     // Restore plugin metadata and non-sensitive KV state (never permissions).
     if (plugins.isNotEmpty) {
-      await PluginBackup.restoreSnapshot(
+      final pluginReport = await PluginBackup.restoreSnapshot(
         plugins,
         force: force,
         serverIds: restored.serverIds,
       );
-      PluginBackup.syncAfterBackupRestore(force: force);
+      PluginBackup.syncAfterBackupRestore(
+        force: force,
+        restoredAt: switch (plugins['updatedAtMs']) {
+          final int at => at,
+          _ => 0,
+        },
+        restoredDataIds: pluginReport.changedDataPlugins,
+      );
     }
 
     backupV2Logger.info('Merge completed');
