@@ -17,7 +17,7 @@ import 'package:server_box/hive/spi_legacy_adapter.dart';
 /// that number can be read at all, because on the launch that upgrades an
 /// install the SQLite side is empty and would report a fresh install's default.
 ///
-/// TODO: delete this, `lib/hive/`, the `hive_ce*` dependencies and the
+/// TODO(#2495): delete this, `lib/hive/`, the `hive_ce*` dependencies and the
 /// `Hive.initFlutter()` call in `main.dart` once no supported install can still
 /// be on Hive. Keep the frozen adapters until then — reading what a released
 /// build wrote is what [_fromLegacy] needs them for.
@@ -63,6 +63,68 @@ abstract final class HiveImport {
     'connection_stats': _intoKvTable('conn_stat'),
     'agent_conversation': _intoKvTable('agent_conversation'),
   };
+
+  /// The names [_boxes] has, for what is asked before there is a store.
+  static const _boxNames = [
+    'setting',
+    'history',
+    'key',
+    'server',
+    'docker',
+    'snippet',
+    'port_forward',
+    'connection_stats',
+    'agent_conversation',
+  ];
+
+  static const _plaintextIndexName = 'conn_stats_index';
+
+  static bool _isRegularFile(String path) =>
+      FileSystemEntity.typeSync(path, followLinks: false) ==
+      FileSystemEntityType.file;
+
+  /// Whether [dir] (defaulting to [HiveStore.boxDir]) holds any legacy Hive
+  /// data box (`.hive`, encrypted or plain) that still needs importing.
+  ///
+  /// Ignores lone `.lock` files and the unencrypted `conn_stats_index` cache so
+  /// a fresh install with stale lock leftovers is not mistaken for an upgrade.
+  static Future<bool> hasDataBoxes({String? dir}) async {
+    final target = dir ?? await HiveStore.boxDir;
+    for (final name in _boxNames) {
+      if (_isRegularFile(target.joinPath('${name}_enc.hive')) ||
+          _isRegularFile(target.joinPath('$name.hive'))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// The regular Hive box and lock files in [dir] (defaulting to
+  /// [HiveStore.boxDir]): encrypted boxes, legacy plain boxes, and their locks.
+  /// They stay on disk after import and are archived with `store.db` on reset.
+  ///
+  /// Excludes `conn_stats_index`, which is unencrypted derivable data and must
+  /// be deleted via [dropPlaintextIndex] rather than archived.
+  static Future<List<File>> boxFiles({String? dir}) async {
+    final target = dir ?? await HiveStore.boxDir;
+    return [
+      for (final name in _boxNames)
+        for (final file in [
+          '${name}_enc.hive',
+          '${name}_enc.lock',
+          '$name.hive',
+          '$name.lock',
+        ])
+          if (target.joinPath(file) case final path when _isRegularFile(path))
+            File(path),
+    ];
+  }
+
+  /// Removes the unencrypted `conn_stats_index.{hive,lock}` files from [dir]
+  /// (defaulting to [HiveStore.boxDir]) so plaintext connection history is
+  /// never left behind on disk or preserved in archives.
+  static Future<bool> dropPlaintextIndex({String? dir}) async =>
+      _dropPlaintextIndex(dir ?? await HiveStore.boxDir);
 
   static const _dependencies = <String, List<String>>{
     'server': ['key'],
@@ -127,6 +189,7 @@ abstract final class HiveImport {
     if (settingStore.get<bool>(_markerKey) == true) return;
     final schemaAtStart = SchemaVersion.stored;
     final boxes = _boxes(settingStore, historyStore);
+    assert(boxes.keys.toSet().containsAll(_boxNames) && boxes.length == _boxNames.length);
 
     // The same directory `HiveStore.init` opens from, asked of it rather than
     // recomputed: the macOS sandbox and the mobile platforms each answer this
@@ -139,8 +202,8 @@ abstract final class HiveImport {
     // `_importBox` goes through `HiveStore`, so it handles either.
     final present = <String>[];
     for (final name in boxes.keys) {
-      if (await File(dir.joinPath('${name}_enc.hive')).exists() ||
-          await File(dir.joinPath('$name.hive')).exists()) {
+      if (_isRegularFile(dir.joinPath('${name}_enc.hive')) ||
+          _isRegularFile(dir.joinPath('$name.hive'))) {
         present.add(name);
       }
     }
@@ -376,7 +439,7 @@ abstract final class HiveImport {
   static bool _dropPlaintextIndex(String dir) {
     var removed = true;
     for (final suffix in const ['.hive', '.lock']) {
-      final file = File(dir.joinPath('conn_stats_index$suffix'));
+      final file = File(dir.joinPath('$_plaintextIndexName$suffix'));
       try {
         if (file.existsSync()) file.deleteSync();
       } catch (e, s) {

@@ -146,6 +146,75 @@ void main() {
     await LocalVault.resetForTest();
   });
 
+  test('an install still on Hive is no fresh one without the keystore', () async {
+    final dir = await Paths.storeDir;
+    expect(await LocalVaultService.probe(dir), LocalVaultProbe.freshNoKeystore);
+
+    // A lone stale .lock file (or unencrypted conn_stats_index) must not block
+    // a fresh install without a keystore.
+    final staleLock = File(dir.joinPath('server_enc.lock'))
+      ..writeAsStringSync('');
+    final plainIndex = File(dir.joinPath('conn_stats_index.hive'))
+      ..writeAsStringSync('idx');
+    expect(await LocalVaultService.probe(dir), LocalVaultProbe.freshNoKeystore);
+    staleLock.deleteSync();
+    plainIndex.deleteSync();
+
+    for (final name in ['server_enc.hive', 'setting.hive']) {
+      final box = File(dir.joinPath(name));
+      box.writeAsStringSync('boxed');
+      final lock = File(dir.joinPath(name.replaceFirst('.hive', '.lock')))
+        ..writeAsStringSync('');
+      final indexFile = File(dir.joinPath('conn_stats_index.hive'))
+        ..writeAsStringSync('plaintext-idx');
+      expect(
+        await LocalVaultService.probe(dir),
+        LocalVaultProbe.existingDbKeystoreUnavailable,
+        reason: name,
+      );
+      expect(LocalVault.mode, LocalVaultMode.system);
+      expect(LocalVault.isEphemeral, isFalse);
+      expect(identical(FlutterSecureStoragePlatform.instance, keystore), isTrue);
+
+      // Put aside atomically with locks, not deleted; plaintext index is
+      // deleted rather than archived; then the start is a fresh one.
+      await LocalVaultService.archiveAndReset();
+      expect(box.existsSync(), isFalse);
+      expect(lock.existsSync(), isFalse);
+      expect(indexFile.existsSync(), isFalse);
+      expect(
+        Directory(dir)
+            .listSync()
+            .whereType<File>()
+            .where((f) => f.path.contains('conn_stats_index')),
+        isEmpty,
+      );
+      expect(
+        [
+          for (final f in Directory(dir).listSync().whereType<File>())
+            if (f.path.startsWith('${box.path}.archived-')) f.readAsStringSync(),
+        ],
+        ['boxed'],
+      );
+      expect(await LocalVaultService.probe(dir), LocalVaultProbe.freshNoKeystore);
+    }
+
+    // Passing a different directory to probe() checks that directory, not Paths.storeDir.
+    final otherDir = Directory.systemTemp.createTempSync('sb_local_vault_other_');
+    addTearDown(() => otherDir.deleteSync(recursive: true));
+    File(otherDir.path.joinPath('server_enc.hive')).writeAsStringSync('other');
+    expect(
+      await LocalVaultService.probe(otherDir.path),
+      LocalVaultProbe.existingDbKeystoreUnavailable,
+    );
+    expect(await LocalVaultService.probe(dir), LocalVaultProbe.freshNoKeystore);
+
+    // With a keystore it is imported as ever.
+    File(dir.joinPath('server_enc.hive')).writeAsStringSync('boxed');
+    keystore.available = true;
+    expect(await LocalVaultService.probe(dir), LocalVaultProbe.useSystem);
+  });
+
   testWidgets('LocalVaultBanner shows calm non-error setup cue in ephemeral mode', (
     tester,
   ) async {
