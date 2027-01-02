@@ -33,7 +33,6 @@ import 'package:server_box/data/provider/app/terminal_shell.dart';
 import 'package:server_box/data/provider/server/await_client.dart';
 import 'package:server_box/data/provider/server/single.dart';
 import 'package:server_box/data/provider/snippet.dart';
-import 'package:server_box/data/provider/tag_registry.dart';
 import 'package:server_box/data/provider/virtual_keyboard.dart';
 import 'package:server_box/data/res/terminal.dart';
 import 'package:server_box/data/store/stores.dart';
@@ -64,15 +63,17 @@ import 'package:server_box/view/page/ssh/page/virt_key_intro.dart';
 import 'package:server_box/view/page/ssh/present_server.dart';
 import 'package:server_box/view/page/ssh/text_view.dart';
 import 'package:server_box/view/page/ssh/widget/mosh_status_banner.dart';
-import 'package:server_box/view/page/ssh/widget/session_dock_scope.dart';
 import 'package:server_box/view/page/ssh/widget/terminal_connection_progress.dart';
 import 'package:server_box/view/page/ssh/widget/terminal_header.dart';
+import 'package:server_box/view/page/ssh/widget/terminal_overlay_scope.dart';
 import 'package:server_box/view/page/ssh/widget/terminal_shortcuts.dart';
 import 'package:server_box/view/page/ssh/widget/terminal_status_dot.dart';
 import 'package:server_box/view/page/ssh/widget/terminal_title_format_sheet.dart';
 import 'package:server_box/view/page/ssh/widget/tmux_session_picker_sheet.dart';
 import 'package:server_box/view/page/ssh/widget/tmux_window_bar.dart';
+import 'package:server_box/view/page/ssh/widget/virtual_key_metrics.dart';
 import 'package:server_box/view/page/ssh/widget/virtual_key_semantics.dart';
+import 'package:server_box/view/widget/snippet_picker.dart' as snippet_picker;
 import 'package:server_box/view/widget/terminal_look_scope.dart';
 import 'package:xterm_plus/core.dart';
 import 'package:xterm_plus/ui.dart' hide TerminalThemes;
@@ -102,12 +103,6 @@ class SSHPage extends ConsumerStatefulWidget {
 
 const _horizonPadding = 7.0;
 const _verticalPadding = 6.0;
-
-/// How tall one row of virtual keys is.
-const _kVirtKeyRowHeight = 37.0;
-
-/// And the dots under them, when there is more than one page of rows.
-const _kVirtKeyDotsHeight = 9.0;
 
 /// How this page owns its [TerminalSession] when disposing.
 enum _SessionOwnership {
@@ -236,6 +231,20 @@ class SSHPageState extends ConsumerState<SSHPage>
   late MediaQueryData _media;
   late TerminalStyle _terminalStyle;
   double _virtKeysHeight = 0;
+
+  /// Active font size driving [_virtKeyMetrics] — tracks both
+  /// [SettingStore.termFontSize] and live pinch-to-zoom on [TerminalView].
+  late double _virtKeyFontSize = Stores.setting.termFontSize.fetch();
+  ValueNotifier<double>? _termSizeNoti;
+  bool _termSizeBindScheduled = false;
+  FocusNode? _ownedFocusNode;
+
+  FocusNode get _effectiveFocusNode =>
+      widget.args.focusNode ??
+      (_ownedFocusNode ??= FocusNode(debugLabel: 'ssh-page-term'));
+
+  VirtKeyMetrics get _virtKeyMetrics =>
+      VirtKeyMetrics.fromFontSize(_virtKeyFontSize);
 
   /// How many rows of keys to show at once, 0 for all of them. The rest go on
   /// pages of their own — see [_virtKeyPages].
@@ -441,6 +450,44 @@ class SSHPageState extends ConsumerState<SSHPage>
   /// The output as plain text, for a screen reader or for selecting by line.
   void openTextView() => TerminalTextPage.route.go(context, _terminal);
 
+  /// Moves keyboard focus onto this terminal view.
+  void focusTerminal({bool keyboard = false}) =>
+      _focusTerminal(keyboard: keyboard);
+
+  /// Runs [snippet] inside this terminal through [SnippetRunnerX.runInTerm],
+  /// guarding shell identity across waits and isolating app-originated input
+  /// when [isolateBroadcast] or [Snippet.needsServer] applies.
+  Future<void> runSnippet(
+    Snippet snippet, {
+    bool isolateBroadcast = false,
+    bool restoreFocus = true,
+  }) async {
+    final spi = widget.args.spi;
+    if (snippet.needsServer && spi == null) return;
+    final shell = _session;
+    bool alive() => mounted && identical(_session, shell);
+    try {
+      await snippet.runInTerm(
+        _terminal,
+        spi,
+        alive: alive,
+        // `${host}`, `${pwd}` and the rest are filled in for this server, so
+        // the text is no other terminal's; broadcast callers also pass
+        // `isolateBroadcast: true` so each target pane expands independently
+        // without echoing into peers.
+        typeWith: (isolateBroadcast || snippet.needsServer)
+            ? _sess.typeAsApp
+            : null,
+      );
+    } catch (e, s) {
+      if (!mounted) return;
+      context.showErrSheet(e, s, '${libL10n.snippet}: ${snippet.name}');
+      return;
+    }
+    if (!mounted) return;
+    if (restoreFocus) _focusTerminal();
+  }
+
   /// Reads out what a key did, while a screen reader is on.
   TerminalAnnouncer? _announcer;
 
@@ -488,8 +535,18 @@ class SSHPageState extends ConsumerState<SSHPage>
   }
 
   @override
+  void didUpdateWidget(covariant SSHPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.args.focusNode == null && widget.args.focusNode != null) {
+      _ownedFocusNode?.dispose();
+      _ownedFocusNode = null;
+    }
+  }
+
+  @override
   void dispose() {
     _introFocus.dispose();
+    _ownedFocusNode?.dispose();
     WidgetsBinding.instance.removeObserver(this);
     _unwatchProgramStatus();
     // The floating window is a view onto this page's session, and draws it
@@ -536,6 +593,10 @@ class SSHPageState extends ConsumerState<SSHPage>
         _sess.close();
     }
     _removeVisibilityListener();
+    _unbindTermSizeListener();
+    Stores.setting.termFontSize.listenable().removeListener(
+      _handleTermFontSizeSettingChanged,
+    );
     Stores.setting.virtualKeyRows.listenable().removeListener(
       _handleVirtKeySettingsChanged,
     );
@@ -576,6 +637,9 @@ class SSHPageState extends ConsumerState<SSHPage>
     // Keep physical and virtual keyboard state in one notifier.
     ref.read(virtualKeyboardProvider.notifier).attach(_terminal);
     _attachAgentHost();
+    Stores.setting.termFontSize.listenable().addListener(
+      _handleTermFontSizeSettingChanged,
+    );
     Stores.setting.virtualKeyRows.listenable().addListener(
       _handleVirtKeySettingsChanged,
     );
@@ -639,10 +703,27 @@ class SSHPageState extends ConsumerState<SSHPage>
     }
   }
 
+  /// Whether this terminal held focus (soft keyboard open) right before the
+  /// Tracks whether the terminal held active input focus right before the app
+  /// left `resumed`, so dismissing the system notification shade does not
+  /// unexpectedly pop the keyboard up when the user had hidden it.
+  bool _restoreFocusOnResume = true;
+  AppLifecycleState _lastLifecycleState = AppLifecycleState.resumed;
+
+  bool get _hasActiveTerminalInput {
+    if (!_effectiveFocusNode.hasFocus) return false;
+    if (isMobile) {
+      return _termKey.currentState?.hasInputConnection == true;
+    }
+    return true;
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     super.didChangeAppLifecycleState(state);
     if (!mounted) return;
+    final prev = _lastLifecycleState;
+    _lastLifecycleState = state;
 
     switch (state) {
       case AppLifecycleState.resumed:
@@ -655,14 +736,24 @@ class SSHPageState extends ConsumerState<SSHPage>
         if (_retryInitialConnectionOnResume && !_openingTerminal) {
           unawaited(_initTerminal());
         }
-        // Next frame, not this one: the tab the user came back to is decided
-        // by the state this frame is built from.
-        WidgetsBinding.instance.addPostFrameCallback((_) => _focusTerminal());
+        // Only restore focus/keyboard if the terminal actually held focus
+        // (and an open IME on mobile) before going inactive/paused.
+        if (_restoreFocusOnResume) {
+          WidgetsBinding.instance.addPostFrameCallback((_) => _focusTerminal());
+        }
         unawaited(_reconnectCoordinator.checkConnectionHealth(immediate: true));
         _reconnectCoordinator.ensureHealthTimerRunning();
         break;
+      case AppLifecycleState.inactive:
+        if (_isVisibleSessionPage && prev == AppLifecycleState.resumed) {
+          _restoreFocusOnResume = _hasActiveTerminalInput;
+        }
+        break;
       case AppLifecycleState.paused:
         if (!_isVisibleSessionPage) return;
+        if (prev == AppLifecycleState.resumed) {
+          _restoreFocusOnResume = _hasActiveTerminalInput;
+        }
         TermSessionManager.setActive(_sessionId, hasTerminal: false);
         break;
       default:
@@ -674,6 +765,7 @@ class SSHPageState extends ConsumerState<SSHPage>
   void didChangeDependencies() {
     super.didChangeDependencies();
     _initStoredCfg();
+    _virtKeyFontSize = _termSizeNoti?.value ?? _terminalStyle.fontSize;
     _syncAnnouncer();
     _media = context.mediaQuery;
 
@@ -693,7 +785,20 @@ class SSHPageState extends ConsumerState<SSHPage>
     final floating = ref.watch(
       terminalShellProvider.select((shell) => identical(shell?.session, _sess)),
     );
-    if (floating) return _buildFloatedAway();
+    if (floating) {
+      if (_termSizeNoti != null) _unbindTermSizeListener();
+      return _buildFloatedAway();
+    }
+
+    final liveTermSizeNoti = _termKey.currentState?.textSizeNoti;
+    if ((liveTermSizeNoti == null || !identical(liveTermSizeNoti, _termSizeNoti)) &&
+        !_termSizeBindScheduled) {
+      _termSizeBindScheduled = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _termSizeBindScheduled = false;
+        if (mounted) _bindTermSizeListener();
+      });
+    }
 
     return TerminalLookScope(
       builder: (context, look) {
@@ -704,6 +809,7 @@ class SSHPageState extends ConsumerState<SSHPage>
           canPop: false,
           onPopInvokedWithResult: (didPop, _) {
             if (didPop) return;
+            if (TerminalTransientOverlay.consumeBack()) return;
             _handleEscKeyOrBackButton();
           },
           child: Scaffold(
@@ -762,11 +868,13 @@ class SSHPageState extends ConsumerState<SSHPage>
           );
         }
 
-        if (isIOS) {
-          child = AnnotatedRegion(
-            value: look.isDark
-                ? SystemUiOverlayStyle.light
-                : SystemUiOverlayStyle.dark,
+        final overlay = TerminalTopOverlayScope.maybeOf(context);
+        if (isMobile && (widget.args.notFromTab || (overlay?.active ?? false))) {
+          final base = look.isDark
+              ? SystemUiOverlayStyle.light
+              : SystemUiOverlayStyle.dark;
+          child = AnnotatedRegion<SystemUiOverlayStyle>(
+            value: base.copyWith(statusBarColor: Colors.transparent),
             child: child,
           );
         }
@@ -790,9 +898,6 @@ class SSHPageState extends ConsumerState<SSHPage>
   /// difference between a terminal that moved and one that broke.
   Widget _buildFloatedAway() {
     final scheme = Theme.of(context).colorScheme;
-    final dockScope = widget.args.notFromTab
-        ? null
-        : TerminalSessionDockScope.maybeOf(context);
     return Scaffold(
       // Nothing floats a terminal opened as a route — the button is on the tab
       // strip — so this branch is not reached today. Kept because the cost of
@@ -827,9 +932,6 @@ class SSHPageState extends ConsumerState<SSHPage>
           ],
         ),
       ),
-      bottomNavigationBar: dockScope?.dockBuilder == null
-          ? null
-          : _buildScopedDock(dockScope!, safeBottom: true),
     );
   }
 
@@ -1013,7 +1115,7 @@ class SSHPageState extends ConsumerState<SSHPage>
             CustomAppBar.sysStatusBarHeight,
           ),
           hideScrollBar: false,
-          focusNode: widget.args.focusNode,
+          focusNode: _effectiveFocusNode,
           onKeyEvent: (focusNode, event) => _ctrlACShortcuts.handle(
             focusNode: focusNode,
             event: event,
@@ -1036,17 +1138,33 @@ class SSHPageState extends ConsumerState<SSHPage>
       ),
     );
 
+    final overlay = TerminalTopOverlayScope.maybeOf(context);
+    final hasTmuxBar = _tmuxPageController.client != null;
+
     final terminalWithProgress = Stack(
       children: [
         terminal,
-        Positioned(
-          top: 8,
-          left: 12,
-          right: 12,
-          child: MoshStatusBanner(
-            linkStatus: _sess.moshLinkStatus,
-            onRebind: () => _sess.moshSession?.rebind(),
-          ),
+        TerminalAltScreenBuilder(
+          terminal: _terminal,
+          builder: (context, inAlt) {
+            final bannerTop =
+                8.0 +
+                ((overlay != null &&
+                        overlay.active &&
+                        !hasTmuxBar &&
+                        !inAlt)
+                    ? overlay.totalInset
+                    : 0.0);
+            return Positioned(
+              top: bannerTop,
+              left: 12,
+              right: 12,
+              child: MoshStatusBanner(
+                linkStatus: _sess.moshLinkStatus,
+                onRebind: () => _sess.moshSession?.rebind(),
+              ),
+            );
+          },
         ),
         if (!_adopted)
           Positioned.fill(
@@ -1109,75 +1227,48 @@ class SSHPageState extends ConsumerState<SSHPage>
       ],
     );
 
-    final dockScope = widget.args.notFromTab
-        ? null
-        : TerminalSessionDockScope.maybeOf(context);
-    final hasDock = dockScope?.dockBuilder != null;
     final hasVirtKeys = !isDesktop && _virtKeysHeight > 0;
+    final tmuxTopInset = (overlay != null && overlay.active && hasTmuxBar)
+        ? overlay.totalInset
+        : 0.0;
 
     return Column(
       children: [
-        TmuxWindowBar(
-          client: _tmuxPageController.client,
-          status: _sess.status,
-          onSelectWindow: (window) =>
-              unawaited(_tmuxPageController.selectWindow(window.id)),
-          onSelectPane: (pane) =>
-              unawaited(_tmuxPageController.selectPane(pane.id)),
-          onNewWindow: _tmuxPageController.createWindow,
-          onCloseWindow: (window) =>
-              unawaited(_tmuxPageController.closeWindow(window.id)),
-          onClosePane: (pane) =>
-              unawaited(_tmuxPageController.closePane(pane.id)),
-          onToggleZoom: _tmuxPageController.toggleZoom,
+        if (tmuxTopInset > 0) SizedBox(height: tmuxTopInset),
+        MediaQuery.removePadding(
+          context: context,
+          removeTop: tmuxTopInset > 0,
+          child: TmuxWindowBar(
+            client: _tmuxPageController.client,
+            status: _sess.status,
+            onSelectWindow: (window) =>
+                unawaited(_tmuxPageController.selectWindow(window.id)),
+            onSelectPane: (pane) =>
+                unawaited(_tmuxPageController.selectPane(pane.id)),
+            onNewWindow: _tmuxPageController.createWindow,
+            onCloseWindow: (window) =>
+                unawaited(_tmuxPageController.closeWindow(window.id)),
+            onClosePane: (pane) =>
+                unawaited(_tmuxPageController.closePane(pane.id)),
+            onToggleZoom: _tmuxPageController.toggleZoom,
+          ),
         ),
-        Expanded(child: terminalContent),
-        // Under the terminal and above the session dock / virtual keys. When a
-        // dock is present it owns the bottom safe area (and only folds away for
-        // the software keyboard, where no home-indicator inset belongs).
+        Expanded(
+          child: TerminalOverlayViewport(
+            terminal: _terminal,
+            scrollController: _terminalScroll,
+            hasTopBarAbove: hasTmuxBar,
+            controller: _terminalController,
+            child: terminalContent,
+          ),
+        ),
+        // Under the terminal and above the virtual keys. When virtual keys are
+        // hidden on mobile, the metrics bar carries the bottom safe area inset.
         if (widget.args.spi case final spi?)
           TerminalMetricsBar(
             serverId: spi.id,
-            bottomInset: (!hasVirtKeys && !hasDock)
-                ? _media.padding.bottom
-                : 0,
+            bottomInset: !hasVirtKeys ? _media.padding.bottom : 0,
           ),
-        if (hasDock)
-          _buildScopedDock(
-            dockScope!,
-            safeBottom: !hasVirtKeys,
-            dimmed: _introStep != null,
-          ),
-      ],
-    );
-  }
-
-  Widget _buildScopedDock(
-    TerminalSessionDockScope dockScope, {
-    required bool safeBottom,
-    bool dimmed = false,
-  }) {
-    final dockBuilder = dockScope.dockBuilder!;
-    final visible = dockScope.visible;
-    final visibleListenable = widget.args.visibleListenable;
-    final dock = visibleListenable == null
-        ? dockBuilder(context, safeBottom: safeBottom, active: true)
-        : ValBuilder<bool>(
-            listenable: visibleListenable,
-            builder: (active) => dockBuilder(
-              context,
-              safeBottom: safeBottom,
-              active: active,
-            ),
-          );
-    return Reveal(
-      open: visible,
-      duration: Durations.short4,
-      children: [
-        IgnorePointer(
-          ignoring: dimmed || !visible,
-          child: Opacity(opacity: dimmed ? 0.35 : 1.0, child: dock),
-        ),
       ],
     );
   }
@@ -1204,10 +1295,13 @@ class SSHPageState extends ConsumerState<SSHPage>
           ignoring: _introStep != null,
           child: SizedBox(
             height: _virtKeysHeight,
-            child: _buildVirtualKey(
-              context,
-              ref.read(virtualKeyboardProvider.notifier),
-              isDark: look.isDark,
+            child: Padding(
+              padding: _virtKeyMetrics.outerPadding,
+              child: _buildVirtualKey(
+                context,
+                ref.read(virtualKeyboardProvider.notifier),
+                isDark: look.isDark,
+              ),
             ),
           ),
         ),
@@ -1338,62 +1432,21 @@ class SSHPageState extends ConsumerState<SSHPage>
       // On this device, only the ones that do not name a server. A script
       // saying `${host}` has no answer here, and substituting an empty string
       // would quietly run a different command rather than refuse.
-      final snippets = ref
+      final hasEligible = ref
           .read(snippetProvider.select((p) => p.snippets))
-          .where((e) => spi != null || !e.needsServer)
-          .toList();
-      if (snippets.isEmpty) {
+          .any((e) => spi != null || !e.needsServer);
+      if (!hasEligible) {
         if (!mounted) return;
         Toast.show(libL10n.empty);
         return;
       }
 
-      // By tag, which is what the virtual key used to offer and this did not.
-      // There is one picker now: the key called a copy of this that bailed
-      // without a word whenever there was no server, so the snippet key did
-      // nothing at all on a shell on this device.
-      final usedTags = ref.read(snippetProvider.select((p) => p.tags));
-      final tagRegistry = ref.read(tagRegistryProvider(TagScope.snippet));
-      final tags = <String>{
-        for (final t in tagRegistry.enabledNames)
-          if (usedTags.contains(t)) t,
-        for (final t in usedTags)
-          if (tagRegistry.isEnabled(t)) t,
-      };
-      final picked = await context.showPickWithTagSheet<Snippet>(
-        title: libL10n.snippet,
-        tags: tags.vn,
-        itemsBuilder: (tag) {
-          if (tag == TagSwitcher.kDefaultTag) return snippets;
-          return snippets.where((e) => e.tags?.contains(tag) ?? false).toList();
-        },
-        display: (snippet) => snippet.name,
+      final selected = await snippet_picker.pickSnippet(
+        context,
+        allowServerMacros: spi != null,
       );
-      final selected = picked?.firstOrNull;
-      if (selected == null) return;
-
-      // A snippet can wait (`${sleep N}`) through a reconnect or a switch to
-      // tmux, and what is left must not be typed into the shell that replaced
-      // it — the same rule the startup snippet path runs under (_runStartupInput).
-      final shell = _session;
-      bool alive() => mounted && identical(_session, shell);
-
-      try {
-        await selected.runInTerm(
-          _terminal,
-          spi,
-          alive: alive,
-          // `${host}`, `${pwd}` and the rest are filled in for this server,
-          // so the text is no other terminal's.
-          typeWith: selected.needsServer ? _sess.typeAsApp : null,
-        );
-      } catch (e, s) {
-        if (!mounted) return;
-        context.showErrSheet(e, s, '${libL10n.snippet}: ${selected.name}');
-        return;
-      }
-      if (!mounted) return;
-      _focusTerminal();
+      if (selected == null || !mounted) return;
+      await runSnippet(selected);
     } finally {
       _isPickingSnippet = false;
     }
@@ -1499,28 +1552,34 @@ class SSHPageState extends ConsumerState<SSHPage>
         ? baseColor.withValues(alpha: 0.38)
         : baseColor;
 
+    final metrics = _virtKeyMetrics;
     final child = item.icon != null
         ? Icon(
             item.icon,
-            size: 17,
+            size: metrics.iconSize,
             color: group == null && !available
                 ? (isDark ? Colors.white : Colors.black).withValues(alpha: 0.38)
                 : (isDark ? Colors.white : Colors.black),
           )
-        : Text(
-            item.text,
-            style: TextStyle(
-              color: fgColor,
-              fontSize: 15,
-              decoration: latch.decoration,
-              decorationColor: fgColor,
-              decorationThickness: 2,
+        : FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              item.text,
+              maxLines: 1,
+              softWrap: false,
+              style: TextStyle(
+                color: fgColor,
+                fontSize: metrics.fontSize,
+                decoration: latch.decoration,
+                decorationColor: fgColor,
+                decorationThickness: 2,
+              ),
             ),
           );
 
     Widget content = SizedBox(
       width: virtKeyWidth,
-      height: _kVirtKeyRowHeight,
+      height: metrics.rowHeight,
       child: Center(child: ExcludeSemantics(child: child)),
     );
     if (group != null) {
@@ -1572,8 +1631,9 @@ class SSHPageState extends ConsumerState<SSHPage>
   /// the strip is too short to spend on anything wordier than this.
   Widget _buildVirtKeyDots(BuildContext context, int count) {
     final scheme = Theme.of(context).colorScheme;
+    final metrics = _virtKeyMetrics;
     return SizedBox(
-      height: _kVirtKeyDotsHeight,
+      height: metrics.dotsHeight,
       child: ValBuilder(
         listenable: _virtKeyPage,
         builder: (current) => Row(
@@ -1584,11 +1644,13 @@ class SSHPageState extends ConsumerState<SSHPage>
                 duration: Durations.short3,
                 curve: Curves.easeOut,
                 margin: const EdgeInsets.symmetric(horizontal: 2),
-                width: i == current ? 13 : 5,
-                height: 3,
+                width: i == current
+                    ? metrics.dotActiveWidth
+                    : metrics.dotIdleWidth,
+                height: metrics.dotHeight,
                 decoration: BoxDecoration(
                   color: i == current ? scheme.primary : scheme.outlineVariant,
-                  borderRadius: BorderRadius.circular(2),
+                  borderRadius: BorderRadius.circular(metrics.dotHeight / 2),
                 ),
               ),
           ],
@@ -1659,7 +1721,7 @@ class SSHPageState extends ConsumerState<SSHPage>
     if (!mounted || !_isVisibleSessionPage) return;
     // In front of the terminal, and what closes it focuses the terminal.
     if (_introStep != null) return _introFocus.requestFocus();
-    widget.args.focusNode?.requestFocus();
+    _effectiveFocusNode.requestFocus();
     if (keyboard) _termKey.currentState?.requestKeyboard();
   }
 
@@ -1690,6 +1752,9 @@ class SSHPageState extends ConsumerState<SSHPage>
         }
         unawaited(_reconnectCoordinator.checkConnectionHealth(immediate: true));
       } else {
+        if (_effectiveFocusNode.hasFocus) {
+          _effectiveFocusNode.unfocus();
+        }
         TermSessionManager.hideTerminal(_sessionId);
       }
     }
@@ -1905,6 +1970,44 @@ class SSHPageState extends ConsumerState<SSHPage>
     ];
   }
 
+  void _handleTermFontSizeSettingChanged() {
+    if (!mounted) return;
+    setState(() {
+      _terminalStyle = TerminalLook.styleOf(context);
+      _virtKeyFontSize = _terminalStyle.fontSize;
+      _updateVirtKeysHeight();
+    });
+  }
+
+  void _bindTermSizeListener() {
+    final noti = _termKey.currentState?.textSizeNoti;
+    if (identical(noti, _termSizeNoti)) return;
+    _unbindTermSizeListener();
+    _termSizeNoti = noti;
+    if (noti == null) return;
+    noti.addListener(_onTerminalPinchSizeChanged);
+    if (noti.value != _virtKeyFontSize && mounted) {
+      setState(() {
+        _virtKeyFontSize = noti.value;
+        _updateVirtKeysHeight();
+      });
+    }
+  }
+
+  void _unbindTermSizeListener() {
+    _termSizeNoti?.removeListener(_onTerminalPinchSizeChanged);
+    _termSizeNoti = null;
+  }
+
+  void _onTerminalPinchSizeChanged() {
+    final next = _termSizeNoti?.value;
+    if (next == null || next == _virtKeyFontSize || !mounted) return;
+    setState(() {
+      _virtKeyFontSize = next;
+      _updateVirtKeysHeight();
+    });
+  }
+
   void _updateVirtKeysHeight() {
     if (!isMobile || _virtKeysList.isEmpty) {
       _virtKeysHeight = 0;
@@ -1914,13 +2017,15 @@ class SSHPageState extends ConsumerState<SSHPage>
     // As tall as the tallest page, which is the first: only the last can be
     // short, and a strip that changed height as it was swiped would move the
     // terminal above it.
-    _virtKeysHeight =
-        _kVirtKeyRowHeight * pages.first.length +
-        (pages.length > 1 ? _kVirtKeyDotsHeight : 0);
+    _virtKeysHeight = _virtKeyMetrics.totalHeight(
+      visibleRows: pages.first.length,
+      pageCount: pages.length,
+    );
   }
 
   @override
   FutureOr<void> afterFirstLayout(BuildContext context) async {
+    _bindTermSizeListener();
     await _showHelp();
     if (!mounted) return;
     // After the dialog, and after nothing else: it points at the key row, so
